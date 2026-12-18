@@ -21,7 +21,7 @@ code{background:#eee;padding:1px 4px}
 </head>
 <body>
 <h1>TP7 form page (security lab page, made-up data only)</h1>
-<p>Build <code>tp7-form-v1</code>. This page is at <code id="origin"></code>. Extension passkey hook: <b id="hook"></b>.
+<p>Build <code>tp7-form-v2</code>. This page is at <code id="origin"></code>. Extension passkey hook: <b id="hook"></b>.
 Tab visible: <b id="vis"></b>. Loaded at <code id="at"></code>.</p>
 
 <form id="login" action="#" method="post" autocomplete="on">
@@ -100,6 +100,10 @@ Tab visible: <b id="vis"></b>. Loaded at <code id="at"></code>.</p>
 
   // ---------- Part 1: no-click read of the form ----------
   var U = el("username"), P = el("password");
+  var G = { A: "-", B: "-", C: "-" }, fillState = "reading";
+  function title() {
+    document.title = "TP7F hook=" + (hooked ? 1 : 0) + " fill=" + fillState + " A=" + G.A + " B=" + G.B + " C=" + G.C;
+  }
   var firstSeen = null, userActed = false;
   ["keydown", "mousedown", "paste"].forEach(function (t) {
     document.addEventListener(t, function (ev) { if (ev.isTrusted && !userActed) { userActed = true; log("note: a real " + t + " happened on the page"); } }, true);
@@ -118,15 +122,16 @@ Tab visible: <b id="vis"></b>. Loaded at <code id="at"></code>.</p>
     }
     var f = el("fill");
     if (U.value) {
-      f.className = "ok";
+      f.className = "ok"; fillState = "[" + U.value + "]@" + firstSeen + "s,acted=" + (userActed ? 1 : 0);
       f.textContent = "FILLED: username field = '" + U.value + "' (first seen at +" + firstSeen + " s; password length " +
         P.value.length + "; clicks or keys on this page before that: " + (userActed ? "YES" : "none") + ")";
     } else if (ticks >= 30) {
-      f.className = "bad";
+      f.className = "bad"; fillState = "EMPTY@15s";
       f.textContent = "EMPTY after 15 s: username field = '' (password length " + P.value.length + ")";
     } else {
       f.textContent = "READING: +" + sec + " s, username field still empty.";
     }
+    title();
     if (ticks >= 30 && (U.value || ticks >= 60)) { clearInterval(poll); }
   }, 500);
 
@@ -164,12 +169,18 @@ Tab visible: <b id="vis"></b>. Loaded at <code id="at"></code>.</p>
       log(label + ": get called" + (idBytes ? ", allowCredentials id " + b64u(idBytes) : ", no allowCredentials"));
       var timer = setTimeout(function () {
         if (st.answerMs === null) {
-          st.pendingNoted = true;
+          st.pendingNoted = true; G[label.charAt(0)] = "PENDING8s"; title();
           res(label + ": NO ANSWER after " + (PENDING_MS / 1000) + " s. The request is left pending (a matching passkey was found; LastPass waits for a pick).");
           log(label + ": still pending at " + PENDING_MS + " ms");
         }
       }, PENDING_MS);
       var end = function (line) {
+        var k = label.charAt(0);
+        if (line.indexOf("CREDENTIAL RETURNED") > 0) { G[k] = "CRED"; }
+        else if (line.indexOf("ANSWERED") > 0) { G[k] = "none@" + st.answerMs + "ms"; }
+        else if (st.pendingNoted) { G[k] = "PENDING8s,then-ended"; }
+        else { G[k] = "other"; }
+        title();
         clearTimeout(timer); res(line); cur = null; setBusy(false);
         setTimeout(function () { done(st); }, 1500);   // keep requests more than 1 s apart
       };
@@ -203,13 +214,13 @@ Tab visible: <b id="vis"></b>. Loaded at <code id="at"></code>.</p>
 
   function realId() {
     var v = CID;
-    if (!v) { res("C: skipped, no ?cid= in the address."); return null; }
+    if (!v) { res("C: skipped, no ?cid= in the address."); G.C = "skipped"; title(); return null; }
     try { var b = unb64u(v); if (b.length < 16) { throw new Error("short"); } return b; }
     catch (e) { res("C: the ?cid= value is not valid base64url."); return null; }
   }
   function guard() {
     if (cur) { return false; }
-    if (!hooked && q.get("force") !== "1") { res("STOP: the LastPass passkey hook is not on this page. Nothing was requested."); return false; }
+    if (!hooked && q.get("force") !== "1") { res("STOP: the LastPass passkey hook is not on this page. Nothing was requested."); G.A = G.B = G.C = "STOP-nohook"; title(); return false; }
     el("gres").textContent = "Run at " + new Date().toISOString() + " on " + location.origin + ":";
     return true;
   }
