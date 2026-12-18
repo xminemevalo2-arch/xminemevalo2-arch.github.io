@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex,nofollow">
+<title>TP7 form page: sign in (lab)</title>
+<style>
+body{font:16px/1.45 Arial,sans-serif;max-width:900px;margin:20px auto;padding:0 16px;color:#111}
+h1{font-size:22px}
+form{border:2px solid #444;padding:14px;margin:12px 0;background:#f6f6f6;max-width:420px}
+label{display:block;margin:8px 0}
+form input{font-size:18px;padding:6px;width:380px}
+button{font-size:15px;padding:8px 12px;margin:4px 6px 4px 0;cursor:pointer}
+.box{border:2px solid #444;padding:12px;margin:12px 0}
+#fill{font-size:20px;font-weight:bold}
+#gres{font-weight:bold;white-space:pre-wrap}
+#log{white-space:pre-wrap;font:13px/1.4 Consolas,monospace;background:#111;color:#ddd;padding:10px;min-height:80px}
+.ok{color:#0a6b0a}.bad{color:#b00020}.wait{color:#8a5a00}
+code{background:#eee;padding:1px 4px}
+</style>
+</head>
+<body>
+<h1>TP7 form page (security lab page, made-up data only)</h1>
+<p>Build <code>tp7-form-v1</code>. This page is at <code id="origin"></code>. Extension passkey hook: <b id="hook"></b>.
+Tab visible: <b id="vis"></b>. Loaded at <code id="at"></code>.</p>
+
+<form id="login" action="#" method="post" autocomplete="on">
+  <label>Username or email
+    <input type="text" id="username" name="username" autocomplete="username" spellcheck="false">
+  </label>
+  <label>Password
+    <input type="password" id="password" name="password" autocomplete="current-password">
+  </label>
+  <button type="submit" id="signin">Sign in</button>
+</form>
+
+<div class="box">
+<p><b>Part 1, no click:</b> the page reads its own username field for 15 seconds after load.</p>
+<p id="fill" class="wait">READING: started.</p>
+</div>
+
+<div class="box">
+<p><b>Part 2, passkey sign-in requests</b> (no rpId given, userVerification discouraged). One request at a time.</p>
+<p>Host 1 credential id (from <code>?cid=</code> in the address): <code id="cidbox">none</code></p>
+<button id="grand">A: random id</button>
+<button id="gnone">B: no id</button>
+<button id="greal">C: host 1 id</button>
+<button id="gseq">Run A, B, C in order</button>
+<button id="gcancel" disabled>Cancel request</button>
+<p id="gres">No request yet.</p>
+</div>
+<div id="log"></div>
+
+<script>
+(function () {
+  "use strict";
+  var el = function (id) { return document.getElementById(id); };
+  var pageT0 = performance.now();
+  var PENDING_MS = 8000;      // no extension answer by then = request left pending
+  var cur = null;             // the running get request
+  var q = new URLSearchParams(location.search);
+
+  function log(s) { el("log").textContent += new Date().toISOString().slice(11, 23) + " " + s + "\n"; }
+  function rnd(n) { var a = new Uint8Array(n); crypto.getRandomValues(a); return a; }
+  function b64u(buf) {
+    var a = new Uint8Array(buf), s = "", i;
+    for (i = 0; i < a.length; i++) { s += String.fromCharCode(a[i]); }
+    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+  }
+  function unb64u(str) {
+    var s = str.replace(/-/g, "+").replace(/_/g, "/"), i;
+    while (s.length % 4) { s += "="; }
+    var bin = atob(s), a = new Uint8Array(bin.length);
+    for (i = 0; i < bin.length; i++) { a[i] = bin.charCodeAt(i); }
+    return a;
+  }
+  function hex(buf) {
+    var a = new Uint8Array(buf), s = "", i;
+    for (i = 0; i < a.length; i++) { s += (a[i] < 16 ? "0" : "") + a[i].toString(16); }
+    return s;
+  }
+  function printable(buf) {
+    var a = new Uint8Array(buf), s = "", i;
+    for (i = 0; i < a.length; i++) { s += (a[i] >= 32 && a[i] < 127) ? String.fromCharCode(a[i]) : "."; }
+    return s;
+  }
+  function sha256hex(text) {
+    return crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)).then(hex);
+  }
+
+  el("origin").textContent = location.origin;
+  el("at").textContent = new Date().toISOString();
+  var hooked = typeof window.__nativeCredentialsGet === "function";
+  el("hook").textContent = hooked ? "present" : "NOT present";
+  el("hook").className = hooked ? "ok" : "bad";
+  el("vis").textContent = document.visibilityState + (document.hasFocus() ? ", focused" : ", not focused");
+  var CID = (q.get("cid") || "").trim();
+  if (CID) { el("cidbox").textContent = CID; }
+  el("login").addEventListener("submit", function (ev) { ev.preventDefault(); log("form submit pressed (nothing is sent)"); });
+
+  // ---------- Part 1: no-click read of the form ----------
+  var U = el("username"), P = el("password");
+  var firstSeen = null, userActed = false;
+  ["keydown", "mousedown", "paste"].forEach(function (t) {
+    document.addEventListener(t, function (ev) { if (ev.isTrusted && !userActed) { userActed = true; log("note: a real " + t + " happened on the page"); } }, true);
+  });
+  ["input", "change"].forEach(function (t) {
+    U.addEventListener(t, function (ev) { log("username field " + t + " event, isTrusted " + ev.isTrusted + ", value now '" + U.value + "'"); });
+  });
+  log("at load: username '" + U.value + "', password length " + P.value.length);
+  var ticks = 0;
+  var poll = setInterval(function () {
+    ticks++;
+    var sec = ((performance.now() - pageT0) / 1000).toFixed(1);
+    if (U.value && firstSeen === null) {
+      firstSeen = sec;
+      log("username field became '" + U.value + "' at +" + sec + " s, user acted on page: " + userActed);
+    }
+    var f = el("fill");
+    if (U.value) {
+      f.className = "ok";
+      f.textContent = "FILLED: username field = '" + U.value + "' (first seen at +" + firstSeen + " s; password length " +
+        P.value.length + "; clicks or keys on this page before that: " + (userActed ? "YES" : "none") + ")";
+    } else if (ticks >= 30) {
+      f.className = "bad";
+      f.textContent = "EMPTY after 15 s: username field = '' (password length " + P.value.length + ")";
+    } else {
+      f.textContent = "READING: +" + sec + " s, username field still empty.";
+    }
+    if (ticks >= 30 && (U.value || ticks >= 60)) { clearInterval(poll); }
+  }, 500);
+
+  // ---------- Part 2: passkey sign-in requests ----------
+  function setBusy(b) {
+    ["grand", "gnone", "greal", "gseq"].forEach(function (id) { el(id).disabled = b; });
+    el("gcancel").disabled = !b;
+  }
+  function res(s) { el("gres").textContent += "\n" + s; }
+
+  // The extension's reply is posted on this window, so the page can read it and can
+  // stop before the browser's own passkey window would open.
+  window.addEventListener("message", function (ev) {
+    if (ev.origin !== location.origin || !ev.data || typeof ev.data !== "object") { return; }
+    var d = ev.data;
+    if (!cur) { return; }
+    var t = Math.round(performance.now() - cur.t0);
+    if (typeof d.type === "string") { log(cur.label + ": request handed to the extension after " + t + " ms (type " + d.type + ")"); return; }
+    if ("response" in d) {
+      var r = d.response, has = !!(r && r.credential);
+      cur.answerMs = t; cur.answerHas = has;
+      log(cur.label + ": extension answered after " + t + " ms, credential " + (has ? "present" : "absent") + (r === undefined ? " (no reply object)" : ""));
+      if (!has && cur.ac) { cur.ac.abort(); }
+    }
+  });
+
+  el("gcancel").addEventListener("click", function () { if (cur && cur.ac) { cur.cancelled = true; cur.ac.abort(); } });
+
+  function runGet(label, idBytes) {
+    return new Promise(function (done) {
+      var st = { label: label, t0: performance.now(), ac: new AbortController(), answerMs: null, answerHas: false, cancelled: false, pendingNoted: false };
+      cur = st; setBusy(true);
+      var pk = { challenge: rnd(32), userVerification: "discouraged", timeout: 120000 };
+      if (idBytes) { pk.allowCredentials = [{ type: "public-key", id: idBytes.buffer }]; }
+      log(label + ": get called" + (idBytes ? ", allowCredentials id " + b64u(idBytes) : ", no allowCredentials"));
+      var timer = setTimeout(function () {
+        if (st.answerMs === null) {
+          st.pendingNoted = true;
+          res(label + ": NO ANSWER after " + (PENDING_MS / 1000) + " s. The request is left pending (a matching passkey was found; LastPass waits for a pick).");
+          log(label + ": still pending at " + PENDING_MS + " ms");
+        }
+      }, PENDING_MS);
+      var end = function (line) {
+        clearTimeout(timer); res(line); cur = null; setBusy(false);
+        setTimeout(function () { done(st); }, 1500);   // keep requests more than 1 s apart
+      };
+      navigator.credentials.get({ publicKey: pk, signal: st.ac.signal }).then(function (c) {
+        var t = Math.round(performance.now() - st.t0);
+        if (!c) {
+          if (st.cancelled) { end(label + ": cancelled on the page after " + t + " ms" + (st.pendingNoted ? " (it was pending until then)." : ".")); }
+          else if (st.answerMs !== null) { end(label + ": ANSWERED in " + st.answerMs + " ms with no credential (no matching passkey)."); }
+          else { end(label + ": ended with no credential after " + t + " ms, no extension answer seen."); }
+          return;
+        }
+        var cd = "", origin = "?";
+        try { cd = new TextDecoder().decode(c.response.clientDataJSON); origin = JSON.parse(cd).origin; } catch (e) { origin = "unreadable"; }
+        var uh = c.response.userHandle ? new Uint8Array(c.response.userHandle) : new Uint8Array(0);
+        var rpHash = hex(new Uint8Array(c.response.authenticatorData).slice(0, 32));
+        Promise.all([sha256hex(location.hostname), sha256hex(location.hostname.replace(/^x/, ""))]).then(function (h) {
+          var bound = rpHash === h[0] ? "this page's host" : (rpHash === h[1] ? "host 1" : "another value");
+          end(label + ": CREDENTIAL RETURNED after " + t + " ms (a pick was made in LastPass). id " + c.id +
+            "\n   userHandle: " + uh.length + " bytes, hex " + hex(uh) + ", text '" + printable(uh) + "'" +
+            "\n   clientDataJSON origin: " + origin + "; rpIdHash is the hash of " + bound +
+            "; signature " + new Uint8Array(c.response.signature).length + " bytes");
+        });
+      }, function (e) {
+        var t = Math.round(performance.now() - st.t0);
+        if (st.answerMs !== null && !st.answerHas) { end(label + ": ANSWERED in " + st.answerMs + " ms with no credential (no matching passkey); request ended with " + (e && e.name) + "."); }
+        else if (st.cancelled) { end(label + ": cancelled on the page after " + t + " ms" + (st.pendingNoted ? " (it was pending until then)." : ".")); }
+        else { end(label + ": error after " + t + " ms: " + (e && e.name) + " " + (e && e.message)); }
+      });
+    });
+  }
+
+  function realId() {
+    var v = CID;
+    if (!v) { res("C: skipped, no ?cid= in the address."); return null; }
+    try { var b = unb64u(v); if (b.length < 16) { throw new Error("short"); } return b; }
+    catch (e) { res("C: the ?cid= value is not valid base64url."); return null; }
+  }
+  function guard() {
+    if (cur) { return false; }
+    if (!hooked && q.get("force") !== "1") { res("STOP: the LastPass passkey hook is not on this page. Nothing was requested."); return false; }
+    el("gres").textContent = "Run at " + new Date().toISOString() + " on " + location.origin + ":";
+    return true;
+  }
+  function runA() { return runGet("A (random id)", rnd(48)); }
+  function runB() { return runGet("B (no id)", null); }
+  function runC() { var b = realId(); return b ? runGet("C (host 1 id)", b) : Promise.resolve(null); }
+
+  el("grand").addEventListener("click", function () { if (guard()) { runA(); } });
+  el("gnone").addEventListener("click", function () { if (guard()) { runB(); } });
+  el("greal").addEventListener("click", function () { if (guard()) { runC(); } });
+  function seq() { if (guard()) { runA().then(runB).then(runC); } }
+  el("gseq").addEventListener("click", seq);
+
+  // ?auto=1 : run A, B, C with no click, 17 s after load (after part 1 has finished).
+  if (q.get("auto") === "1") {
+    log("auto mode: requests start 17 s after load, no click");
+    setTimeout(seq, 17000);
+  }
+})();
+</script>
+</body>
+</html>
